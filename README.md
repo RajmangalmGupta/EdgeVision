@@ -85,7 +85,7 @@ streamlit run dashboard/app.py
 
 ## Deploy on Streamlit Community Cloud
 
-`requirements.txt` automatically installs `opencv-python-headless` on Linux cloud servers and `opencv-python` on macOS.
+`packages.txt` installs the Linux system libraries (`libgl1`, `libglib2.0-0`) required by OpenCV when installed alongside `ultralytics`.
 
 1. Open [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
 2. Click **Create app** → choose `RajmangalmGupta/EdgeVision`, branch `main`, main file `dashboard/app.py`.
