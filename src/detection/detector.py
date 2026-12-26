@@ -44,11 +44,14 @@ class ObjectDetector:
             "source": frame,
             "conf": self.confidence,
             "device": self.device,
+            "max_det": 25,
             "verbose": False,
         }
         if imgsz is not None:
             predict_kwargs["imgsz"] = imgsz
-        results = self.model.predict(**predict_kwargs)
+        # inference_mode() disables autograd tracking overhead for faster inference.
+        with torch.inference_mode():
+            results = self.model.predict(**predict_kwargs)
 
         detections: list[dict[str, Any]] = []
         boxes = results[0].boxes
@@ -68,9 +71,17 @@ class ObjectDetector:
         return detections
 
 
-def draw_detections(frame: np.ndarray, detections: list[dict[str, Any]]) -> np.ndarray:
-    """Draw green bounding boxes, labels, and optional track IDs on a copy."""
-    output = frame.copy()
+def draw_detections(
+    frame: np.ndarray,
+    detections: list[dict[str, Any]],
+    inplace: bool = False,
+) -> np.ndarray:
+    """Draw green bounding boxes, labels, and optional track IDs.
+
+    Pass `inplace=True` when the caller already owns a disposable frame buffer
+    to avoid an unnecessary full-frame memory copy.
+    """
+    output = frame if inplace else frame.copy()
     for det in detections:
         x1, y1, x2, y2 = det["box"]
         prefix = f"#{det['track_id']} " if "track_id" in det else ""

@@ -6,7 +6,6 @@ Run locally:
 
 import platform
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -25,10 +24,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.camera.camera import Webcam
 from src.detection.detector import ObjectDetector, draw_detections
 from src.pipeline.main import load_config
+from src.pipeline.worker import LatestFrameWorker
 from src.tracking.tracker import ObjectTracker
 
 RESOLUTIONS = {
     "320x240": (320, 240),
+    "480x360": (480, 360),
     "640x480": (640, 480),
     "1280x720": (1280, 720),
 }
@@ -39,8 +40,12 @@ RTC_CONFIG = {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
 
 @st.cache_resource
 def get_detector(model_path: str, device: str) -> ObjectDetector:
-    """Load the YOLO model once and reuse it across Streamlit reruns."""
-    return ObjectDetector(model_path=model_path, device=device)
+    """Load and warm up the YOLO model once across Streamlit reruns."""
+    detector = ObjectDetector(model_path=model_path, device=device)
+    # Warm up so the first real camera frame does not stall waiting for compilation.
+    dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+    detector.detect(dummy, imgsz=320)
+    return detector
 
 
 def decode_uploaded_image(raw_bytes: bytes) -> np.ndarray | None:
@@ -77,70 +82,53 @@ def render_single_frame(
         st.info("No objects detected above the current confidence threshold.")
 
 
-def make_live_callback(
-    detector: ObjectDetector,
-    confidence: float,
-    enable_tracking: bool,
-    imgsz: int,
-    detect_every: int,
-    iou_threshold: float,
-    max_missed: int,
-):
-    """Create a thread-safe WebRTC callback for smooth real-time detection.
+def make_live_callback(worker: LatestFrameWorker):
+    """Create a non-blocking WebRTC callback backed by LatestFrameWorker.
 
-    Runs YOLO every `detect_every` frames and reuses the latest tracked boxes
-    on in-between frames so video stays smooth even on a slow cloud CPU.
+    Never waits for YOLO — hands off the newest frame and immediately draws the
+    latest available tracked boxes in-place so video stays low-latency.
     """
-    lock = threading.Lock()
-    tracker = ObjectTracker(iou_threshold=iou_threshold, max_missed=max_missed)
-    state = {
-        "prev_time": time.perf_counter(),
-        "frame_count": 0,
-        "last_objects": [],
-        "last_total_label": "Tracking: OFF" if not enable_tracking else "Total: 0",
-        "last_infer_ms": 0.0,
-    }
+    state = {"prev_time": time.perf_counter(), "stream_fps": 0.0}
 
     def video_frame_callback(frame: av.VideoFrame) -> av.VideoFrame:
         bgr = frame.to_ndarray(format="bgr24")
-        with lock:
-            state["frame_count"] += 1
-            should_detect = (
-                state["frame_count"] == 1 or state["frame_count"] % detect_every == 0
+        worker.submit(bgr)
+        objects, total_label, infer_ms, det_fps, dropped = worker.get_results()
+
+        # Draw directly onto `bgr` (already a fresh array from PyAV) to avoid a copy.
+        draw_detections(bgr, objects, inplace=True)
+
+        now = time.perf_counter()
+        dt = now - state["prev_time"]
+        state["prev_time"] = now
+        if dt > 0:
+            inst = 1.0 / dt
+            state["stream_fps"] = (
+                inst if state["stream_fps"] == 0.0 else 0.15 * inst + 0.85 * state["stream_fps"]
             )
-            if should_detect:
-                t0 = time.perf_counter()
-                detector.confidence = confidence
-                detections = detector.detect(bgr, imgsz=imgsz)
-                state["last_infer_ms"] = (time.perf_counter() - t0) * 1000.0
-
-                if enable_tracking:
-                    state["last_objects"] = tracker.update(detections)
-                    state["last_total_label"] = f"Total: {tracker.total_unique_objects}"
-                else:
-                    state["last_objects"] = detections
-                    state["last_total_label"] = "Tracking: OFF"
-
-            output_objects = state["last_objects"]
-            total_label = state["last_total_label"]
-            infer_ms = state["last_infer_ms"]
-
-            annotated = draw_detections(bgr, output_objects)
-
-            now = time.perf_counter()
-            fps = 1.0 / max(now - state["prev_time"], 1e-6)
-            state["prev_time"] = now
 
         cv2.putText(
-            annotated,
-            f"FPS: {fps:.1f} | Infer: {infer_ms:.0f}ms | Active: {len(output_objects)} | {total_label}",
-            (10, 28),
+            bgr,
+            f"Stream: {state['stream_fps']:.0f} FPS | Det: {det_fps:.1f} FPS | "
+            f"Infer: {infer_ms:.0f}ms | Drop: {dropped}",
+            (8, 22),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
+            0.48,
             (255, 255, 0),
-            2,
+            1,
+            cv2.LINE_AA,
         )
-        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
+        cv2.putText(
+            bgr,
+            f"Active: {len(objects)} | {total_label}",
+            (8, 42),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (255, 255, 0),
+            1,
+            cv2.LINE_AA,
+        )
+        return av.VideoFrame.from_ndarray(bgr, format="bgr24")
 
     return video_frame_callback
 
@@ -173,8 +161,8 @@ def main() -> None:
         "Input Mode",
         input_modes,
         index=0,
-        help="Live Camera streams your browser webcam in real time via WebRTC "
-        "(works on Streamlit Cloud). Upload Image runs on a single photo.",
+        help="Live Camera streams your browser webcam with non-blocking background "
+        "inference (low latency). Upload Image runs on a single photo.",
     )
     if not has_local_camera:
         st.sidebar.caption("Local Webcam hidden: no camera device on this cloud server.")
@@ -190,50 +178,63 @@ def main() -> None:
 
     if mode == "Live Camera":
         enable_tracking = st.sidebar.checkbox("Enable Object Tracking", value=True)
-        # Smaller input size + frame skipping keeps video smooth on cloud CPUs.
         is_cpu = device == "cpu" or not torch.backends.mps.is_available()
-        imgsz = st.sidebar.selectbox("Inference Size", [256, 320, 480, 640], index=1 if is_cpu else 2)
-        detect_every = st.sidebar.slider(
-            "Detect Every N Frames",
-            min_value=1,
-            max_value=5,
-            value=3 if is_cpu else 1,
-            help="Higher = smoother video on slow CPUs (reuses last boxes on skipped frames).",
+        imgsz = st.sidebar.selectbox(
+            "Inference Size",
+            [256, 320, 480, 640],
+            index=1 if is_cpu else 2,
+        )
+        stream_res = st.sidebar.selectbox(
+            "Camera Resolution",
+            ["320x240", "480x360", "640x480"],
+            index=1 if is_cpu else 2,
+            help="Lower resolution reduces network and encoding latency.",
         )
 
         detector = get_detector(model_path, device)
+        detector.confidence = confidence
+
+        # Reuse one background worker per session so sliders update live without thread leaks.
+        worker: LatestFrameWorker | None = st.session_state.get("infer_worker")
+        if worker is None or not worker.is_alive or worker.detector is not detector:
+            if worker is not None:
+                worker.stop()
+            worker = LatestFrameWorker(
+                detector=detector,
+                enable_tracking=enable_tracking,
+                imgsz=imgsz,
+                iou_threshold=track_cfg["iou_threshold"],
+                max_missed=track_cfg["max_missed"],
+            )
+            st.session_state["infer_worker"] = worker
+        else:
+            worker.enable_tracking = enable_tracking
+            worker.imgsz = imgsz
+
         st.info(
-            "Click **START** below and allow camera access to run continuous "
-            "real-time detection and tracking."
+            "Click **START** below and allow camera access. Inference runs in a separate "
+            "background thread (latest-frame mode) so video never blocks waiting for YOLO."
         )
         st.caption(
-            f"Running on **{detector.device.upper()}** · Inference size: **{imgsz}px** · "
-            f"Detect every **{detect_every}** frame(s)"
+            f"Device: **{detector.device.upper()}** · Inference: **{imgsz}px** · "
+            f"Stream: **{stream_res}**"
         )
 
-        callback = make_live_callback(
-            detector=detector,
-            confidence=confidence,
-            enable_tracking=enable_tracking,
-            imgsz=imgsz,
-            detect_every=detect_every,
-            iou_threshold=track_cfg["iou_threshold"],
-            max_missed=track_cfg["max_missed"],
-        )
+        width, height = RESOLUTIONS[stream_res]
         webrtc_streamer(
             key="edgevision-live",
             mode=WebRtcMode.SENDRECV,
             rtc_configuration=RTC_CONFIG,
-            # Request 640x480 @ ~15 FPS so browsers don't push heavy 1080p streams to CPU servers.
             media_stream_constraints={
                 "video": {
-                    "width": {"ideal": 640},
-                    "height": {"ideal": 480},
-                    "frameRate": {"ideal": 15, "max": 20},
+                    "width": {"ideal": width},
+                    "height": {"ideal": height},
+                    "frameRate": {"ideal": 15 if is_cpu else 24, "max": 30},
                 },
                 "audio": False,
             },
-            video_frame_callback=callback,
+            video_frame_callback=make_live_callback(worker),
+            on_video_ended=worker.stop,
             async_processing=True,
             video_receiver_size=1,
         )
@@ -266,7 +267,7 @@ def main() -> None:
         return
 
     # Local Webcam mode (for running directly on macOS / Linux edge devices)
-    res_label = st.sidebar.selectbox("Resolution", list(RESOLUTIONS.keys()), index=1)
+    res_label = st.sidebar.selectbox("Resolution", list(RESOLUTIONS.keys()), index=2)
     enable_tracking = st.sidebar.checkbox("Enable Object Tracking", value=True)
     running = st.sidebar.toggle("Start Camera", value=False)
 
@@ -309,7 +310,7 @@ def main() -> None:
                 output_objects = detections
                 total_unique = len(detections)
 
-            annotated = draw_detections(frame, output_objects)
+            annotated = draw_detections(frame, output_objects, inplace=True)
 
             now = time.perf_counter()
             fps = 1.0 / max(now - prev_time, 1e-6)
