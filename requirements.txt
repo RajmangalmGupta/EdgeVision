@@ -1,7 +1,7 @@
 # EdgeVision dependencies (minimal, local + Streamlit Cloud compatible)
 # Note: ultralytics depends on opencv-python, so Linux cloud hosts also need
 # system libraries listed in packages.txt (libgl1, libglib2.0-0).
-numpy<2.0
+numpy>=2.0
 opencv-python>=4.9,!=4.13.0.90
 pyyaml>=6.0
 torch>=2.2
