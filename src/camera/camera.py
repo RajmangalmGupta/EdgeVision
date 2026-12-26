@@ -5,6 +5,7 @@ using the same open / read / release methods.
 """
 
 import logging
+import platform
 import time
 
 import cv2
@@ -31,10 +32,11 @@ class Webcam:
             self.cap = cv2.VideoCapture(self.index)
 
         if not self.cap.isOpened():
-            raise RuntimeError(
-                f"Could not open webcam {self.index}. "
-                "Check macOS System Settings -> Privacy & Security -> Camera."
-            )
+            if platform.system() == "Darwin":
+                hint = "Check macOS System Settings -> Privacy & Security -> Camera."
+            else:
+                hint = "No webcam device was found on this host (expected on cloud servers)."
+            raise RuntimeError(f"Could not open webcam {self.index}. {hint}")
 
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)

@@ -4,6 +4,7 @@ Run locally:
     .venv/bin/streamlit run dashboard/app.py
 """
 
+import platform
 import sys
 import time
 from pathlib import Path
@@ -86,15 +87,23 @@ def main() -> None:
     if torch.backends.mps.is_available():
         device_options.insert(1, "mps")
 
+    # Hide Local Webcam on cloud Linux containers that have no /dev/video0 device.
+    has_local_camera = platform.system() != "Linux" or Path("/dev/video0").exists()
+    input_modes = ["Upload Image", "Browser Camera"]
+    if has_local_camera:
+        input_modes.append("Local Webcam")
+
     # Sidebar controls
     st.sidebar.header("Controls")
     mode = st.sidebar.radio(
         "Input Mode",
-        ["Upload Image", "Browser Camera", "Local Webcam"],
+        input_modes,
         index=0,
-        help="Use Upload Image or Browser Camera on Streamlit Cloud. "
-        "Use Local Webcam only when running on your MacBook/edge device.",
+        help="Upload Image and Browser Camera work in any browser (including Streamlit Cloud). "
+        "Local Webcam runs OpenCV capture directly on your MacBook or edge device.",
     )
+    if not has_local_camera:
+        st.sidebar.caption("Local Webcam hidden: no camera device on this cloud server.")
     device = st.sidebar.selectbox("Device", device_options, index=0)
     confidence = st.sidebar.slider(
         "Confidence Threshold",
