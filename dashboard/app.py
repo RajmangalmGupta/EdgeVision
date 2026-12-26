@@ -95,8 +95,8 @@ def make_live_callback(worker: LatestFrameWorker):
         worker.submit(bgr)
         objects, total_label, infer_ms, det_fps, dropped = worker.get_results()
 
-        # Draw directly onto `bgr` (already a fresh array from PyAV) to avoid a copy.
-        draw_detections(bgr, objects, inplace=True)
+        # Draw onto a copy so PyAV's incoming frame buffer is never mutated.
+        annotated = draw_detections(bgr, objects)
 
         now = time.perf_counter()
         dt = now - state["prev_time"]
@@ -108,7 +108,7 @@ def make_live_callback(worker: LatestFrameWorker):
             )
 
         cv2.putText(
-            bgr,
+            annotated,
             f"Stream: {state['stream_fps']:.0f} FPS | Det: {det_fps:.1f} FPS | "
             f"Infer: {infer_ms:.0f}ms | Drop: {dropped}",
             (8, 22),
@@ -119,7 +119,7 @@ def make_live_callback(worker: LatestFrameWorker):
             cv2.LINE_AA,
         )
         cv2.putText(
-            bgr,
+            annotated,
             f"Active: {len(objects)} | {total_label}",
             (8, 42),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -128,7 +128,7 @@ def make_live_callback(worker: LatestFrameWorker):
             1,
             cv2.LINE_AA,
         )
-        return av.VideoFrame.from_ndarray(bgr, format="bgr24")
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
     return video_frame_callback
 
