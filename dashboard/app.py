@@ -1,6 +1,6 @@
-"""Minimal Streamlit frontend for EdgeVision (reuses existing src modules).
+"""Minimal Streamlit frontend for EdgeVision (local + Streamlit Cloud ready).
 
-Run:
+Run locally:
     .venv/bin/streamlit run dashboard/app.py
 """
 
@@ -8,7 +8,10 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
 import streamlit as st
+import torch
 
 # Allow importing `src` when launched via `streamlit run dashboard/app.py`.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -33,21 +36,66 @@ def get_detector(model_path: str, device: str) -> ObjectDetector:
     return ObjectDetector(model_path=model_path, device=device)
 
 
+def decode_uploaded_image(raw_bytes: bytes) -> np.ndarray | None:
+    """Convert uploaded/camera image bytes into an OpenCV BGR array."""
+    buffer = np.frombuffer(raw_bytes, dtype=np.uint8)
+    return cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+
+
+def render_single_frame(
+    frame: np.ndarray,
+    detector: ObjectDetector,
+    col_metrics: tuple,
+) -> None:
+    """Run detection on one still frame and display annotated result + metrics."""
+    start = time.perf_counter()
+    detections = detector.detect(frame)
+    latency_ms = (time.perf_counter() - start) * 1000.0
+    annotated = draw_detections(frame, detections)
+
+    fps_metric, active_metric, total_metric, device_metric = col_metrics
+    fps_metric.metric("Inference", f"{latency_ms:.1f} ms")
+    active_metric.metric("Objects", str(len(detections)))
+    counts: dict[str, int] = {}
+    for det in detections:
+        counts[det["label"]] = counts.get(det["label"], 0) + 1
+    total_metric.metric("Classes", str(len(counts)))
+    device_metric.metric("Device", detector.device.upper())
+
+    st.image(annotated, channels="BGR", width="stretch")
+    if counts:
+        summary = " | ".join(f"**{label}**: {count}" for label, count in counts.items())
+        st.markdown(f"Detected — {summary}")
+    else:
+        st.info("No objects detected above the current confidence threshold.")
+
+
 def main() -> None:
     st.set_page_config(page_title="EdgeVision", layout="wide")
     st.title("EdgeVision")
-    st.caption("Local on-device object detection & tracking powered by YOLO + OpenCV")
+    st.caption("On-device object detection & tracking powered by YOLO + OpenCV")
 
     config = load_config(str(PROJECT_ROOT / "configs" / "config.yaml"))
     cam_cfg = config["camera"]
     model_cfg = config["model"]
     track_cfg = config["tracking"]
+    model_path = str(PROJECT_ROOT / model_cfg["path"])
+
+    # Show only devices actually supported on this host.
+    device_options = ["auto", "cpu"]
+    if torch.backends.mps.is_available():
+        device_options.insert(1, "mps")
 
     # Sidebar controls
     st.sidebar.header("Controls")
-    running = st.sidebar.toggle("Start Camera", value=False)
-    device = st.sidebar.selectbox("Device", ["auto", "mps", "cpu"], index=0)
-    res_label = st.sidebar.selectbox("Resolution", list(RESOLUTIONS.keys()), index=1)
+    mode = st.sidebar.radio(
+        "Input Mode",
+        ["Upload Image", "Browser Camera", "Local Webcam"],
+        index=0,
+        help="Use Upload Image or Browser Camera on Streamlit Cloud. "
+        "Use Local Webcam only when running on your MacBook/edge device.",
+    )
+    device = st.sidebar.selectbox("Device", device_options, index=0)
     confidence = st.sidebar.slider(
         "Confidence Threshold",
         min_value=0.1,
@@ -55,14 +103,57 @@ def main() -> None:
         value=float(model_cfg["confidence"]),
         step=0.05,
     )
-    enable_tracking = st.sidebar.checkbox("Enable Object Tracking", value=True)
 
-    # Top metric cards
-    col_fps, col_active, col_total, col_dev = st.columns(4)
-    fps_metric = col_fps.empty()
-    active_metric = col_active.empty()
-    total_metric = col_total.empty()
-    device_metric = col_dev.empty()
+    col_metrics = tuple(col.empty() for col in st.columns(4))
+    fps_metric, active_metric, total_metric, device_metric = col_metrics
+
+    if mode == "Upload Image":
+        uploaded = st.file_uploader(
+            "Upload an image to detect objects",
+            type=["jpg", "jpeg", "png", "webp"],
+        )
+        if uploaded is None:
+            fps_metric.metric("Inference", "—")
+            active_metric.metric("Objects", "0")
+            total_metric.metric("Classes", "0")
+            device_metric.metric("Device", device.upper())
+            st.info("Upload an image above to run YOLO object detection.")
+            return
+
+        frame = decode_uploaded_image(uploaded.getvalue())
+        if frame is None:
+            st.error("Could not decode the uploaded image.")
+            return
+
+        detector = get_detector(model_path, device)
+        detector.confidence = confidence
+        render_single_frame(frame, detector, col_metrics)
+        return
+
+    if mode == "Browser Camera":
+        snapshot = st.camera_input("Take a photo using your browser camera")
+        if snapshot is None:
+            fps_metric.metric("Inference", "—")
+            active_metric.metric("Objects", "0")
+            total_metric.metric("Classes", "0")
+            device_metric.metric("Device", device.upper())
+            st.info("Click **Take Photo** above to run detection on your camera snapshot.")
+            return
+
+        frame = decode_uploaded_image(snapshot.getvalue())
+        if frame is None:
+            st.error("Could not decode the camera snapshot.")
+            return
+
+        detector = get_detector(model_path, device)
+        detector.confidence = confidence
+        render_single_frame(frame, detector, col_metrics)
+        return
+
+    # Local Webcam mode (for running directly on macOS / Linux edge devices)
+    res_label = st.sidebar.selectbox("Resolution", list(RESOLUTIONS.keys()), index=1)
+    enable_tracking = st.sidebar.checkbox("Enable Object Tracking", value=True)
+    running = st.sidebar.toggle("Start Camera", value=False)
 
     video_slot = st.empty()
     counts_slot = st.empty()
@@ -72,10 +163,12 @@ def main() -> None:
         active_metric.metric("Active Objects", "0")
         total_metric.metric("Total Unique", "0")
         device_metric.metric("Device", device.upper())
-        video_slot.info("Toggle **Start Camera** in the sidebar to begin detection.")
+        video_slot.info(
+            "Toggle **Start Camera** in the sidebar (works only when running locally "
+            "with a connected webcam)."
+        )
         return
 
-    model_path = str(PROJECT_ROOT / model_cfg["path"])
     detector = get_detector(model_path, device)
     detector.confidence = confidence
     device_metric.metric("Device", detector.device.upper())

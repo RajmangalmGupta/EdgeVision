@@ -1,6 +1,7 @@
-# Phase 1 & Dashboard dependencies (minimal)
+# EdgeVision dependencies (minimal, local + Streamlit Cloud compatible)
 numpy<2.0
-opencv-python>=4.9
+opencv-python>=4.9; sys_platform == "darwin"
+opencv-python-headless>=4.9; sys_platform != "darwin"
 pyyaml>=6.0
 torch>=2.2
 ultralytics>=8.3

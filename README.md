@@ -83,6 +83,15 @@ streamlit run dashboard/app.py
 
 *First run automatically downloads `yolo11n.pt` (~5.4 MB) into `models/`. Grant Camera permission to Terminal/VS Code in **System Settings → Privacy & Security → Camera** if prompted.*
 
+## Deploy on Streamlit Community Cloud
+
+`requirements.txt` automatically installs `opencv-python-headless` on Linux cloud servers and `opencv-python` on macOS.
+
+1. Open [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
+2. Click **Create app** → choose `RajmangalmGupta/EdgeVision`, branch `main`, main file `dashboard/app.py`.
+3. Under **Advanced settings**, select **Python 3.11**, then click **Deploy**.
+4. In the deployed app, use **Upload Image** or **Browser Camera** (since cloud servers don't have a physical webcam attached for **Local Webcam** mode).
+
 ## Benchmarks
 
 Reproducible cross-model (`FP32`, `LiteRT FP32`, `LiteRT INT8`, `Pruned`) and cross-resolution (`320x240`, `640x480`, `1280x720`) benchmarks will be added in Phase 7. No placeholder or fabricated numbers are reported.
