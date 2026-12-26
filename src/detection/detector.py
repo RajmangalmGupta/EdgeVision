@@ -37,15 +37,18 @@ class ObjectDetector:
         self.model = YOLO(model_path)
         logger.info("Loaded %s on device='%s'.", model_path, self.device)
 
-    def detect(self, frame: np.ndarray) -> list[dict[str, Any]]:
+    def detect(self, frame: np.ndarray, imgsz: int | None = None) -> list[dict[str, Any]]:
         """Run YOLO on one BGR frame and return a list of simple detection dicts."""
         # Ultralytics handles resizing, BGR->RGB conversion, normalization, and NMS.
-        results = self.model.predict(
-            source=frame,
-            conf=self.confidence,
-            device=self.device,
-            verbose=False,
-        )
+        predict_kwargs: dict[str, Any] = {
+            "source": frame,
+            "conf": self.confidence,
+            "device": self.device,
+            "verbose": False,
+        }
+        if imgsz is not None:
+            predict_kwargs["imgsz"] = imgsz
+        results = self.model.predict(**predict_kwargs)
 
         detections: list[dict[str, Any]] = []
         boxes = results[0].boxes

@@ -90,7 +90,7 @@ streamlit run dashboard/app.py
 1. Open [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
 2. Click **Create app** → choose `RajmangalmGupta/EdgeVision`, branch `main`, main file `dashboard/app.py`.
 3. Under **Advanced settings**, select **Python 3.11**, then click **Deploy**.
-4. In the deployed app, use **Upload Image** or **Browser Camera** (since cloud servers don't have a physical webcam attached for **Local Webcam** mode).
+4. In the deployed app, use **Live Camera** (real-time WebRTC streaming from your browser webcam) or **Upload Image**. On Streamlit Cloud's free CPU tier, keep **Inference Size** at `320` for smoother live FPS.
 
 ## Benchmarks
 

@@ -6,13 +6,16 @@ Run locally:
 
 import platform
 import sys
+import threading
 import time
 from pathlib import Path
 
+import av
 import cv2
 import numpy as np
 import streamlit as st
 import torch
+from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
 # Allow importing `src` when launched via `streamlit run dashboard/app.py`.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +33,9 @@ RESOLUTIONS = {
     "1280x720": (1280, 720),
 }
 
+# Public Google STUN server helps WebRTC connect across home/cloud networks.
+RTC_CONFIG = {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+
 
 @st.cache_resource
 def get_detector(model_path: str, device: str) -> ObjectDetector:
@@ -38,7 +44,7 @@ def get_detector(model_path: str, device: str) -> ObjectDetector:
 
 
 def decode_uploaded_image(raw_bytes: bytes) -> np.ndarray | None:
-    """Convert uploaded/camera image bytes into an OpenCV BGR array."""
+    """Convert uploaded image bytes into an OpenCV BGR array."""
     buffer = np.frombuffer(raw_bytes, dtype=np.uint8)
     return cv2.imdecode(buffer, cv2.IMREAD_COLOR)
 
@@ -71,10 +77,55 @@ def render_single_frame(
         st.info("No objects detected above the current confidence threshold.")
 
 
+def make_live_callback(
+    detector: ObjectDetector,
+    confidence: float,
+    enable_tracking: bool,
+    imgsz: int,
+    iou_threshold: float,
+    max_missed: int,
+):
+    """Create a thread-safe WebRTC callback for real-time detection & tracking."""
+    lock = threading.Lock()
+    tracker = ObjectTracker(iou_threshold=iou_threshold, max_missed=max_missed)
+    state = {"prev_time": time.perf_counter()}
+
+    def video_frame_callback(frame: av.VideoFrame) -> av.VideoFrame:
+        bgr = frame.to_ndarray(format="bgr24")
+        with lock:
+            detector.confidence = confidence
+            detections = detector.detect(bgr, imgsz=imgsz)
+            if enable_tracking:
+                output_objects = tracker.update(detections)
+                total_label = f"Total: {tracker.total_unique_objects}"
+            else:
+                output_objects = detections
+                total_label = "Tracking: OFF"
+
+            annotated = draw_detections(bgr, output_objects)
+
+            now = time.perf_counter()
+            fps = 1.0 / max(now - state["prev_time"], 1e-6)
+            state["prev_time"] = now
+
+        cv2.putText(
+            annotated,
+            f"FPS: {fps:.1f} | Active: {len(output_objects)} | {total_label}",
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 0),
+            2,
+        )
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
+
+    return video_frame_callback
+
+
 def main() -> None:
     st.set_page_config(page_title="EdgeVision", layout="wide")
     st.title("EdgeVision")
-    st.caption("On-device object detection & tracking powered by YOLO + OpenCV")
+    st.caption("Real-time object detection & tracking powered by YOLO + OpenCV")
 
     config = load_config(str(PROJECT_ROOT / "configs" / "config.yaml"))
     cam_cfg = config["camera"]
@@ -89,7 +140,7 @@ def main() -> None:
 
     # Hide Local Webcam on cloud Linux containers that have no /dev/video0 device.
     has_local_camera = platform.system() != "Linux" or Path("/dev/video0").exists()
-    input_modes = ["Upload Image", "Browser Camera"]
+    input_modes = ["Live Camera", "Upload Image"]
     if has_local_camera:
         input_modes.append("Local Webcam")
 
@@ -99,11 +150,12 @@ def main() -> None:
         "Input Mode",
         input_modes,
         index=0,
-        help="Upload Image and Browser Camera work in any browser (including Streamlit Cloud). "
-        "Local Webcam runs OpenCV capture directly on your MacBook or edge device.",
+        help="Live Camera streams your browser webcam in real time via WebRTC "
+        "(works on Streamlit Cloud). Upload Image runs on a single photo.",
     )
     if not has_local_camera:
         st.sidebar.caption("Local Webcam hidden: no camera device on this cloud server.")
+
     device = st.sidebar.selectbox("Device", device_options, index=0)
     confidence = st.sidebar.slider(
         "Confidence Threshold",
@@ -112,6 +164,38 @@ def main() -> None:
         value=float(model_cfg["confidence"]),
         step=0.05,
     )
+
+    if mode == "Live Camera":
+        enable_tracking = st.sidebar.checkbox("Enable Object Tracking", value=True)
+        # Smaller input size keeps real-time FPS smoother on cloud CPUs.
+        default_imgsz = 0 if device == "cpu" or not torch.backends.mps.is_available() else 1
+        imgsz = st.sidebar.selectbox("Inference Size", [320, 480, 640], index=default_imgsz)
+
+        detector = get_detector(model_path, device)
+        st.info(
+            "Click **START** below and allow camera access to run continuous "
+            "real-time detection and tracking."
+        )
+        st.caption(f"Running on **{detector.device.upper()}** · Inference size: **{imgsz}px**")
+
+        callback = make_live_callback(
+            detector=detector,
+            confidence=confidence,
+            enable_tracking=enable_tracking,
+            imgsz=imgsz,
+            iou_threshold=track_cfg["iou_threshold"],
+            max_missed=track_cfg["max_missed"],
+        )
+        webrtc_streamer(
+            key="edgevision-live",
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=RTC_CONFIG,
+            media_stream_constraints={"video": True, "audio": False},
+            video_frame_callback=callback,
+            async_processing=True,
+            video_receiver_size=1,
+        )
+        return
 
     col_metrics = tuple(col.empty() for col in st.columns(4))
     fps_metric, active_metric, total_metric, device_metric = col_metrics
@@ -132,26 +216,6 @@ def main() -> None:
         frame = decode_uploaded_image(uploaded.getvalue())
         if frame is None:
             st.error("Could not decode the uploaded image.")
-            return
-
-        detector = get_detector(model_path, device)
-        detector.confidence = confidence
-        render_single_frame(frame, detector, col_metrics)
-        return
-
-    if mode == "Browser Camera":
-        snapshot = st.camera_input("Take a photo using your browser camera")
-        if snapshot is None:
-            fps_metric.metric("Inference", "—")
-            active_metric.metric("Objects", "0")
-            total_metric.metric("Classes", "0")
-            device_metric.metric("Device", device.upper())
-            st.info("Click **Take Photo** above to run detection on your camera snapshot.")
-            return
-
-        frame = decode_uploaded_image(snapshot.getvalue())
-        if frame is None:
-            st.error("Could not decode the camera snapshot.")
             return
 
         detector = get_detector(model_path, device)
