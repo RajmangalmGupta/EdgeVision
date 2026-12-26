@@ -82,25 +82,48 @@ def make_live_callback(
     confidence: float,
     enable_tracking: bool,
     imgsz: int,
+    detect_every: int,
     iou_threshold: float,
     max_missed: int,
 ):
-    """Create a thread-safe WebRTC callback for real-time detection & tracking."""
+    """Create a thread-safe WebRTC callback for smooth real-time detection.
+
+    Runs YOLO every `detect_every` frames and reuses the latest tracked boxes
+    on in-between frames so video stays smooth even on a slow cloud CPU.
+    """
     lock = threading.Lock()
     tracker = ObjectTracker(iou_threshold=iou_threshold, max_missed=max_missed)
-    state = {"prev_time": time.perf_counter()}
+    state = {
+        "prev_time": time.perf_counter(),
+        "frame_count": 0,
+        "last_objects": [],
+        "last_total_label": "Tracking: OFF" if not enable_tracking else "Total: 0",
+        "last_infer_ms": 0.0,
+    }
 
     def video_frame_callback(frame: av.VideoFrame) -> av.VideoFrame:
         bgr = frame.to_ndarray(format="bgr24")
         with lock:
-            detector.confidence = confidence
-            detections = detector.detect(bgr, imgsz=imgsz)
-            if enable_tracking:
-                output_objects = tracker.update(detections)
-                total_label = f"Total: {tracker.total_unique_objects}"
-            else:
-                output_objects = detections
-                total_label = "Tracking: OFF"
+            state["frame_count"] += 1
+            should_detect = (
+                state["frame_count"] == 1 or state["frame_count"] % detect_every == 0
+            )
+            if should_detect:
+                t0 = time.perf_counter()
+                detector.confidence = confidence
+                detections = detector.detect(bgr, imgsz=imgsz)
+                state["last_infer_ms"] = (time.perf_counter() - t0) * 1000.0
+
+                if enable_tracking:
+                    state["last_objects"] = tracker.update(detections)
+                    state["last_total_label"] = f"Total: {tracker.total_unique_objects}"
+                else:
+                    state["last_objects"] = detections
+                    state["last_total_label"] = "Tracking: OFF"
+
+            output_objects = state["last_objects"]
+            total_label = state["last_total_label"]
+            infer_ms = state["last_infer_ms"]
 
             annotated = draw_detections(bgr, output_objects)
 
@@ -110,10 +133,10 @@ def make_live_callback(
 
         cv2.putText(
             annotated,
-            f"FPS: {fps:.1f} | Active: {len(output_objects)} | {total_label}",
-            (10, 30),
+            f"FPS: {fps:.1f} | Infer: {infer_ms:.0f}ms | Active: {len(output_objects)} | {total_label}",
+            (10, 28),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
+            0.58,
             (255, 255, 0),
             2,
         )
@@ -167,22 +190,33 @@ def main() -> None:
 
     if mode == "Live Camera":
         enable_tracking = st.sidebar.checkbox("Enable Object Tracking", value=True)
-        # Smaller input size keeps real-time FPS smoother on cloud CPUs.
-        default_imgsz = 0 if device == "cpu" or not torch.backends.mps.is_available() else 1
-        imgsz = st.sidebar.selectbox("Inference Size", [320, 480, 640], index=default_imgsz)
+        # Smaller input size + frame skipping keeps video smooth on cloud CPUs.
+        is_cpu = device == "cpu" or not torch.backends.mps.is_available()
+        imgsz = st.sidebar.selectbox("Inference Size", [256, 320, 480, 640], index=1 if is_cpu else 2)
+        detect_every = st.sidebar.slider(
+            "Detect Every N Frames",
+            min_value=1,
+            max_value=5,
+            value=3 if is_cpu else 1,
+            help="Higher = smoother video on slow CPUs (reuses last boxes on skipped frames).",
+        )
 
         detector = get_detector(model_path, device)
         st.info(
             "Click **START** below and allow camera access to run continuous "
             "real-time detection and tracking."
         )
-        st.caption(f"Running on **{detector.device.upper()}** · Inference size: **{imgsz}px**")
+        st.caption(
+            f"Running on **{detector.device.upper()}** · Inference size: **{imgsz}px** · "
+            f"Detect every **{detect_every}** frame(s)"
+        )
 
         callback = make_live_callback(
             detector=detector,
             confidence=confidence,
             enable_tracking=enable_tracking,
             imgsz=imgsz,
+            detect_every=detect_every,
             iou_threshold=track_cfg["iou_threshold"],
             max_missed=track_cfg["max_missed"],
         )
@@ -190,7 +224,15 @@ def main() -> None:
             key="edgevision-live",
             mode=WebRtcMode.SENDRECV,
             rtc_configuration=RTC_CONFIG,
-            media_stream_constraints={"video": True, "audio": False},
+            # Request 640x480 @ ~15 FPS so browsers don't push heavy 1080p streams to CPU servers.
+            media_stream_constraints={
+                "video": {
+                    "width": {"ideal": 640},
+                    "height": {"ideal": 480},
+                    "frameRate": {"ideal": 15, "max": 20},
+                },
+                "audio": False,
+            },
             video_frame_callback=callback,
             async_processing=True,
             video_receiver_size=1,
