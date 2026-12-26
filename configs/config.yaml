@@ -1,0 +1,18 @@
+# EdgeVision Phase 1 Settings
+
+camera:
+  index: 0        # 0 = MacBook built-in webcam
+  width: 640
+  height: 480
+
+model:
+  path: "models/yolo11n.pt"
+  confidence: 0.4
+  device: "auto"  # "auto" (uses Apple MPS GPU if available), "mps", or "cpu"
+
+tracking:
+  iou_threshold: 0.3  # Minimum box overlap to keep the same track ID
+  max_missed: 15      # Frames a lost object stays alive before expiring
+
+display:
+  window_name: "EdgeVision - Phase 2 (press q to quit)"
